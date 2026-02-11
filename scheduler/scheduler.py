@@ -1,47 +1,34 @@
 import time
 from concurrent.futures import ThreadPoolExecutor
-from db import get_conn
-from worker import execute_task
 
-MAX_CONCURRENT_TASKS = 3
+from models.task import TaskStatus
+from repository.task_repository import TaskRepository
+from workers.worker import execute_task
+from core.config import MAX_CONCURRENT_TASKS, SCHEDULER_POLL_INTERVAL
+from core.logging_config import get_logger
+
+logger = get_logger("scheduler")
+
 executor = ThreadPoolExecutor(max_workers=MAX_CONCURRENT_TASKS)
 
-def scheduler_loop():
+def  scheduler_loop():
+    logger.info("Scheduler started")
     while True:
-        with get_conn() as conn:
-            running = conn.execute(
-                "SELECT COUNT(*) FROM tasks WHERE status='RUNNING'"
-            ).fetchone()[0]
-
+        try:
+            running = TaskRepository.count_by_status(status=TaskStatus.RUNNING)
             available = MAX_CONCURRENT_TASKS - running
-            if available <= 0:
-                time.sleep(0.5)
-                continue
 
-            rows = conn.execute("""
-                SELECT t.id, t.duration_ms
-                FROM tasks t
-                WHERE t.status='QUEUED'
-                AND NOT EXISTS (
-                    SELECT 1 FROM dependencies d
-                    JOIN tasks dep ON dep.id = d.depends_on
-                    WHERE d.task_id = t.id AND dep.status != 'COMPLETED'
-                )
-                LIMIT ?
-            """, (available,)).fetchall()
+            if available > 0:
+                tasks = TaskRepository.fetch_runnable(limit=available)
+                for task in tasks:
+                    if TaskRepository.claim_task(task_id=task["id"]):
+                        logger.info(f"Task claimed: {task['id']}")
+                        executor.submit(
+                            execute_task,
+                            task["id"],
+                            task["duration_ms"]
+                        )
 
-            for row in rows:
-                updated = conn.execute("""
-                    UPDATE tasks
-                    SET status='RUNNING'
-                    WHERE id=? AND status='QUEUED'
-                """, (row["id"],)).rowcount
-
-                if updated == 1:
-                    executor.submit(
-                        execute_task,
-                        row["id"],
-                        row["duration_ms"]
-                    )
-
-        time.sleep(0.5)
+            time.sleep(SCHEDULER_POLL_INTERVAL)
+        except Exception as e:
+            logger.exception("Scheduler loop error")
